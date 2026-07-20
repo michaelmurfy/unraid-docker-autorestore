@@ -1,0 +1,118 @@
+#!/bin/bash
+# Recreate selected absent Docker containers from their Unraid user templates.
+
+set -uo pipefail
+
+SETTINGS='/boot/config/plugins/container-recovery/settings.json'
+TEMPLATE_DIR='/boot/config/plugins/dockerMan/templates-user'
+REBUILDER='/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/rebuild_container'
+LOCK_DIR='/tmp/container-recovery.lock'
+
+log() {
+  logger -t container-recovery -- "$*"
+  printf '%s\n' "$*"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: check-and-restore [--check|--restore] [container ...]
+
+--check   Report selected containers that are missing.
+--restore Recreate selected containers that are missing (default).
+
+Without container names, uses the scheduled protection list from settings.
+EOF
+}
+
+mode='--restore'
+case "${1:-}" in
+  --check|--restore) mode="$1"; shift ;;
+  -h|--help) usage; exit 0 ;;
+  '') ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  log 'A recovery run is already in progress; skipping.'
+  exit 0
+fi
+trap 'rmdir "$LOCK_DIR"' EXIT
+
+if ! docker info >/dev/null 2>&1; then
+  log 'ERROR: Docker is not running; no recovery attempted.'
+  exit 1
+fi
+
+if [[ ! -r "$SETTINGS" ]]; then
+  log "ERROR: settings not found at $SETTINGS."
+  exit 1
+fi
+
+if (( $# )); then
+  targets=("$@")
+else
+  mapfile -t targets < <(
+    php -r '
+      $s = json_decode(@file_get_contents($argv[1]), true);
+      foreach (($s["containers"] ?? []) as $name) {
+        if (is_string($name)) echo $name, PHP_EOL;
+      }
+    ' "$SETTINGS"
+  )
+fi
+
+if (( ${#targets[@]} == 0 )); then
+  log 'No containers are configured for recovery.'
+  exit 0
+fi
+
+status=0
+for name in "${targets[@]}"; do
+  if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    log "ERROR: ignoring unsafe container name '$name'."
+    status=2
+    continue
+  fi
+
+  if docker container inspect "$name" >/dev/null 2>&1; then
+    log "PRESENT: $name"
+    continue
+  fi
+
+  template="$TEMPLATE_DIR/my-$name.xml"
+  if [[ ! -r "$template" ]]; then
+    log "ERROR: $name is absent and its template is unavailable: $template"
+    status=1
+    continue
+  fi
+
+  template_name="$(sed -n 's|^[[:space:]]*<Name>\(.*\)</Name>[[:space:]]*$|\1|p' "$template" | head -n 1)"
+  if [[ "$template_name" != "$name" ]]; then
+    log "ERROR: refusing $name: template name is '$template_name'."
+    status=2
+    continue
+  fi
+
+  if [[ "$mode" == '--check' ]]; then
+    log "ABSENT: $name (template ready)"
+    status=1
+    continue
+  fi
+
+  log "RESTORING: $name"
+  if ! php -q "$REBUILDER" "$name"; then
+    log "ERROR: Unraid failed to rebuild $name."
+    status=1
+    continue
+  fi
+
+  if docker container inspect "$name" >/dev/null 2>&1; then
+    state="$(docker inspect --format '{{if .State.Running}}running{{else}}{{.State.Status}}{{end}}' "$name")"
+    log "RESTORED: $name ($state)"
+  else
+    log "ERROR: $name remains absent after rebuild."
+    status=1
+  fi
+done
+
+exit "$status"

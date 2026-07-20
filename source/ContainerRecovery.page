@@ -1,0 +1,116 @@
+Menu="Utilities"
+Icon="medkit"
+Title="Container Recovery"
+---
+<?php
+$settingsFile = '/boot/config/plugins/container-recovery/settings.json';
+$defaults = ['enabled' => true, 'schedule' => '45 2 * * *', 'containers' => ['sonarr']];
+$saved = json_decode((string) @file_get_contents($settingsFile), true);
+$settings = is_array($saved) ? array_merge($defaults, $saved) : $defaults;
+$dockerContainers = [];
+exec("docker ps -a --format '{{.Names}}' 2>/dev/null", $dockerContainers);
+$dockerContainers = array_values(array_unique(array_filter($dockerContainers)));
+natcasesort($dockerContainers);
+$dockerContainers = array_values($dockerContainers);
+$protected = array_flip(array_map('strtolower', $settings['containers']));
+$missingProtected = array_values(array_filter(
+  $settings['containers'],
+  static fn(string $name): bool => !in_array(strtolower($name), array_map('strtolower', $dockerContainers), true)
+));
+?>
+<p>Recreate selected containers only when their Docker records are missing. Recovery uses the saved Unraid user template and never overwrites a present container.</p>
+<dl class="settings">
+  <dt>Automatic recovery:</dt>
+  <dd><select id="enabled"><option value="true">Enabled</option><option value="false">Disabled</option></select></dd>
+  <dt>Schedule:</dt>
+  <dd><input id="schedule" class="narrow" type="text" value="<?=htmlspecialchars($settings['schedule'])?>"> <span class="help">Five-field cron. Default runs 45 minutes after Community Applications' 02:00 update check.</span></dd>
+  <dt>Protected containers:</dt>
+  <dd><select id="containers" multiple size="10" style="min-width:300px"><?php foreach ($dockerContainers as $name): ?><option value="<?=htmlspecialchars($name)?>" <?=isset($protected[strtolower($name)]) ? 'selected' : ''?>><?=htmlspecialchars($name)?></option><?php endforeach; ?></select><br><span class="help">Select the current containers that scheduled recovery may recreate if they disappear.</span></dd>
+  <dt>Missing protected containers:</dt>
+  <dd><input id="missingContainers" class="narrow" type="text" value="<?=htmlspecialchars(implode(',', $missingProtected))?>" placeholder="sonarr,radarr"> <span class="help">Optional names for containers already absent.</span></dd>
+</dl>
+<input type="button" id="save" value="Save settings">
+<input type="button" id="run" value="Run recovery now">
+<input type="button" id="discover" value="Discover missing templates">
+<pre id="result" style="margin-top:16px;display:none"></pre>
+<div id="discovered" style="margin-top:16px;display:none">
+  <p><b>Missing templates</b> — select only containers you want to recreate. Historic templates may be obsolete.</p>
+  <div id="discoveredList"></div>
+  <input type="button" id="restoreSelected" value="Restore selected containers">
+</div>
+
+<script>
+const recoveryUrl = '/plugins/container-recovery/actions.php';
+$('#enabled').val(<?=json_encode($settings['enabled'] ? 'true' : 'false')?>);
+
+function showResult(text, isError) {
+  $('#result').text(text).toggle(true).css('color', isError ? 'var(--error, #b00)' : '');
+}
+
+$('#save').on('click', function () {
+  $.post(recoveryUrl, {
+    action: 'save',
+    enabled: $('#enabled').val(),
+    schedule: $('#schedule').val(),
+    containers: $('#containers').val() || [],
+    missingContainers: $('#missingContainers').val()
+  }).done(function (response) {
+    if (response.ok) showResult('Settings saved.'); else showResult(response.error, true);
+  }).fail(function (xhr) {
+    showResult(xhr.responseJSON?.error || 'Unable to save settings.', true);
+  });
+});
+
+$('#run').on('click', function () {
+  const button = $(this).prop('disabled', true).val('Running…');
+  $.post(recoveryUrl, {action: 'run'}).done(function (response) {
+    showResult(response.output || 'Recovery finished.', !response.ok);
+  }).fail(function (xhr) {
+    showResult(xhr.responseJSON?.error || 'Recovery failed.', true);
+  }).always(function () {
+    button.prop('disabled', false).val('Run recovery now');
+  });
+});
+
+$('#discover').on('click', function () {
+  const button = $(this).prop('disabled', true).val('Discovering…');
+  $.post(recoveryUrl, {action: 'discover'}).done(function (response) {
+    const list = $('#discoveredList').empty();
+    if (!response.containers.length) {
+      list.text('No missing template-backed containers found.');
+    } else {
+      response.containers.forEach(function (name) {
+        const id = 'recover-' + name.replace(/[^A-Za-z0-9_.-]/g, '-');
+        list.append($('<div>').append(
+          $('<label>').attr('for', id).append(
+            $('<input>').attr({id: id, type: 'checkbox', name: 'discoveredContainers', value: name}),
+            document.createTextNode(' ' + name)
+          )
+        ));
+      });
+    }
+    $('#discovered').show();
+  }).fail(function (xhr) {
+    showResult(xhr.responseJSON?.error || 'Unable to discover templates.', true);
+  }).always(function () {
+    button.prop('disabled', false).val('Discover missing templates');
+  });
+});
+
+$('#restoreSelected').on('click', function () {
+  const names = $('input[name="discoveredContainers"]:checked').map(function () { return this.value; }).get();
+  if (!names.length) {
+    showResult('Select at least one discovered container.', true);
+    return;
+  }
+  if (!confirm('Restore ' + names.join(', ') + ' from their saved templates?')) return;
+  const button = $(this).prop('disabled', true).val('Restoring…');
+  $.post(recoveryUrl, {action: 'restoreSelected', containers: names}).done(function (response) {
+    showResult(response.output || 'Recovery finished.', !response.ok);
+  }).fail(function (xhr) {
+    showResult(xhr.responseJSON?.error || 'Recovery failed.', true);
+  }).always(function () {
+    button.prop('disabled', false).val('Restore selected containers');
+  });
+});
+</script>

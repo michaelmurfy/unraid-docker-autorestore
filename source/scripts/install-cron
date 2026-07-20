@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+
+SETTINGS='/boot/config/plugins/container-recovery/settings.json'
+ROOT_CRON='/etc/cron.d/root'
+WORKER='/usr/local/emhttp/plugins/container-recovery/scripts/check-and-restore'
+
+rm -f /etc/cron.d/container-recovery
+
+enabled="$(php -r '$s=json_decode(@file_get_contents($argv[1]),true); echo (($s["enabled"] ?? false) ? "true" : "false");' "$SETTINGS")"
+schedule="$(php -r '$s=json_decode(@file_get_contents($argv[1]),true); echo $s["schedule"] ?? "";' "$SETTINGS")"
+
+temp="$(mktemp)"
+awk '
+  /^# container-recovery begin$/ { skip=1; next }
+  /^# container-recovery end$/ { skip=0; next }
+  !skip { print }
+' "$ROOT_CRON" > "$temp"
+
+if [[ "$enabled" != 'true' ]]; then
+  mv "$temp" "$ROOT_CRON"
+  killall -HUP crond 2>/dev/null || true
+  exit 0
+fi
+
+# Five cron time fields only. The command is fixed below. Unraid uses BusyBox
+# crond, whose per-user crontabs live in /etc/cron.d; arbitrary cron.d files
+# do not use the distro-style sixth "user" field.
+if [[ ! "$schedule" =~ ^[0-9*/,\ -]+[[:space:]][0-9*/,\ -]+[[:space:]][0-9*/,\ -]+[[:space:]][0-9*/,\ -]+[[:space:]][0-9*/,\ -]+$ ]]; then
+  rm -f "$temp"
+  logger -t container-recovery "Invalid schedule '$schedule'; scheduled recovery disabled."
+  exit 1
+fi
+
+{
+  cat "$temp"
+  echo '# container-recovery begin'
+  printf '%s %q --restore >/var/log/container-recovery.log 2>&1\n' "$schedule" "$WORKER"
+  echo '# container-recovery end'
+} > "$ROOT_CRON"
+rm -f "$temp"
+killall -HUP crond 2>/dev/null || true
